@@ -975,12 +975,12 @@ function AppContent() {
     xfadeRef.current = null
     if (x.raf) cancelAnimationFrame(x.raf)
     const { outEl, inEl, nextIdx, song, bitrate } = x
-    outEl.pause()
-    try { outEl.currentTime = 0; outEl.removeAttribute('src'); outEl.load() } catch {}
-    // Swap roles BEFORE state updates — listeners/handlers rebound on this
-    // render must target the element that's actually producing sound.
+    // Switch ownership before pausing the outgoing element so its pause
+    // fallback cannot mistake a crossfade commit for a natural track end.
     activeElRef.current = 1 - activeElRef.current
     setActiveEl(activeElRef.current)
+    outEl.pause()
+    try { outEl.currentTime = 0; outEl.removeAttribute('src'); outEl.load() } catch {}
     fadingRef.current = false
     inEl.volume = muted ? 0 : volume
     // Advance queue state — mirrors handleNext's bookkeeping minus the
@@ -1340,7 +1340,10 @@ function AppContent() {
   useEffect(() => {
     if (!audible()) return
     const el = audible()
-    const onEnded = () => {
+    let handled = false
+    const finishTrack = () => {
+      if (handled || el !== audible()) return
+      handled = true
       // Outgoing ended mid-fade — the crossfade owns the advance, but the
       // finished song still earns its play count first (threshold gate may
       // not have fired for short tails). A pending handshake resolves
@@ -1369,8 +1372,19 @@ function AppContent() {
         handleNext()
       }
     }
-    el.addEventListener('ended', onEnded)
-    return () => el.removeEventListener('ended', onEnded)
+    const onPause = () => {
+      const nearEnd = Number.isFinite(el.duration) && el.duration > 0 &&
+        el.currentTime >= el.duration - 0.25
+      // Some streamed sources pause at EOF without dispatching `ended`.
+      // Keep ordinary user pauses from advancing playback.
+      if (el.ended || nearEnd) finishTrack()
+    }
+    el.addEventListener('ended', finishTrack)
+    el.addEventListener('pause', onPause)
+    return () => {
+      el.removeEventListener('ended', finishTrack)
+      el.removeEventListener('pause', onPause)
+    }
   }, [repeat, currentSong, queue, queueIndex, shuffle, shuffleOrder, shufflePos, autoplayEnabled, activeEl])
 
   // Handle visibility change - resume playback when app returns from background (iOS/Android)
