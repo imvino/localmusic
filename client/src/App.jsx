@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { BrowserRouter, Routes, Route, useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom'
 import { Compass, Search, Menu, X, ArrowLeft, Library } from 'lucide-react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -35,6 +35,7 @@ import { ProtectedRoute, useAppAuth } from './components/AuthGate'
 import { useLibrarySync } from './hooks/useLibrarySync'
 import usePresence from './hooks/usePresence'
 import { usePlaylistStore } from './stores/playlistStore'
+import { reportPlaybackTrace as sendPlaybackTrace } from './utils/errorReporter'
 import { enableEq, warmEq, setEqGains, ensureGraph, resumeGraph, setNormGainDb, measureRmsDb } from './audio/eq'
 import { isDownloaded, downloadUrlFor, reconcileDownloads } from './utils/downloads'
 import { getSongArtwork, decodeHtmlEntities, readContentLanguages } from './utils'
@@ -235,6 +236,79 @@ function AppContent() {
   useEffect(() => {
     currentSongRef.current = currentSong
   }, [currentSong])
+  const playbackTraceRef = useRef([])
+  const playbackTraceReportedRef = useRef(false)
+  const playbackEndRef = useRef(null)
+  const playbackEndWatchdogRef = useRef(null)
+  const lastPlaybackTimeRef = useRef(null)
+
+  const capturePlaybackTrace = useCallback((event, audio = audible(), details = {}) => {
+    const round = value => Number.isFinite(value) ? Math.round(value * 10) / 10 : null
+    const row = {
+      at: Date.now(),
+      event,
+      queueIndex,
+      queueLength: queue.length,
+      shuffle,
+      shufflePos,
+      repeat,
+      autoplay: autoplayEnabled,
+      details,
+      audio: audio ? {
+        time: round(audio.currentTime),
+        duration: round(audio.duration),
+        paused: audio.paused,
+        ended: audio.ended,
+        readyState: audio.readyState,
+        networkState: audio.networkState,
+        errorCode: audio.error?.code || null
+      } : null
+    }
+    playbackTraceRef.current = [...playbackTraceRef.current, row].slice(-10)
+    return row
+  }, [queueIndex, queue.length, shuffle, shufflePos, repeat, autoplayEnabled])
+
+  const reportPlaybackAnomaly = useCallback((reason, details = {}) => {
+    if (playbackTraceReportedRef.current || privateSessionRef.current) return
+    playbackTraceReportedRef.current = true
+    sendPlaybackTrace({
+      reason,
+      details,
+      events: playbackTraceRef.current
+    })
+  }, [])
+
+  const observePlaybackStarted = useCallback((song, audio, source, startedQueueIndex = queueIndex) => {
+    const ended = playbackEndRef.current
+    const sameSong = !!(ended?.songId && song?.id && String(ended.songId) === String(song.id))
+    capturePlaybackTrace('track-playing', audio, {
+      source,
+      sameSongAsPreviousEnd: sameSong,
+      startedQueueIndex,
+      previousQueueIndex: ended?.queueIndex ?? null
+    })
+    if (!ended) return
+
+    if (playbackEndWatchdogRef.current) clearTimeout(playbackEndWatchdogRef.current)
+    playbackEndWatchdogRef.current = null
+    playbackEndRef.current = null
+    if (ended.repeat === 'off' && sameSong && startedQueueIndex === ended.queueIndex) {
+      capturePlaybackTrace('same-track-restarted-with-repeat-off', audio, {
+        source,
+        sameQueueIndex: true,
+        expectedNextIndex: ended.expectedNextIndex
+      })
+      reportPlaybackAnomaly('same-track-restarted-with-repeat-off', {
+        sameQueueIndex: true,
+        expectedNextIndex: ended.expectedNextIndex,
+        queueIndex: startedQueueIndex
+      })
+    }
+  }, [capturePlaybackTrace, queueIndex, reportPlaybackAnomaly])
+
+  useEffect(() => () => {
+    if (playbackEndWatchdogRef.current) clearTimeout(playbackEndWatchdogRef.current)
+  }, [])
 
   // Use TanStack Query for health check
   const { data: healthData, isError: healthError } = useHealthCheck(true)
@@ -1005,6 +1079,7 @@ function AppContent() {
       isStream: true
     })
     setIsPlaying(true)
+    observePlaybackStarted(song, inEl, 'crossfade-commit', nextIdx)
     recordPlayStats(song, inEl.duration || song.duration)
   }
 
@@ -1095,6 +1170,15 @@ function AppContent() {
     // Add error event listener for audio loading errors
     const handleError = (e) => {
       console.error('Audio error:', e)
+      capturePlaybackTrace('audio-error', audio, {
+        mediaErrorCode: audio.error?.code || null,
+        afterTrackEnd: !!playbackEndRef.current
+      })
+      if (playbackEndRef.current) {
+        reportPlaybackAnomaly('audio-error-after-track-end', {
+          expectedNextIndex: playbackEndRef.current.expectedNextIndex
+        })
+      }
       showToastMessage('Failed to play audio. The stream URL may be invalid.', 'error')
       setIsPlaying(false)
     }
@@ -1102,6 +1186,38 @@ function AppContent() {
     // Add timeupdate event listener for progress tracking and adaptive bitrate
     const handleTimeUpdate = () => {
       setCurrentTime(audio.currentTime)
+      const previousSample = lastPlaybackTimeRef.current
+      const songId = currentSong?.id ? String(currentSong.id) : null
+      const timeSample = {
+        songId,
+        queueIndex,
+        time: audio.currentTime,
+        duration: audio.duration,
+        bitrate: currentBitrate,
+        at: Date.now()
+      }
+      if (
+        repeat === 'off' &&
+        previousSample?.songId === songId &&
+        previousSample?.queueIndex === queueIndex &&
+        previousSample?.bitrate === currentBitrate &&
+        previousSample.duration > 0 &&
+        previousSample.time >= previousSample.duration - 15 &&
+        audio.currentTime <= 2 &&
+        timeSample.at - previousSample.at < 30000
+      ) {
+        capturePlaybackTrace('media-time-reset-with-repeat-off', audio, {
+          fromTime: Math.round(previousSample.time * 10) / 10,
+          toTime: Math.round(audio.currentTime * 10) / 10,
+          queueIndex
+        })
+        reportPlaybackAnomaly('media-time-reset-with-repeat-off', {
+          fromTime: Math.round(previousSample.time * 10) / 10,
+          toTime: Math.round(audio.currentTime * 10) / 10,
+          queueIndex
+        })
+      }
+      lastPlaybackTimeRef.current = timeSample
       // Keep lock-screen/control-center seek bar in sync (Android, iOS 18+)
       if (audio.duration > 0) {
         try {
@@ -1217,6 +1333,7 @@ function AppContent() {
 
     // Record play history only when playback actually starts
     const handlePlaying = () => {
+      observePlaybackStarted(currentSong, audio, 'media-playing')
       // Smooth transitions: fade in only at a track START — `playing` also
       // fires on resume/rebuffer where a dip would be a mid-song volume drop
       if (smoothTransitions && !muted && volume > 0 && audio.currentTime < 1) {
@@ -1242,7 +1359,7 @@ function AppContent() {
       audio.removeEventListener('loadedmetadata', handleLoadedMetadata)
       audio.removeEventListener('playing', handlePlaying)
     }
-  }, [currentSong, isPlaying, volume, muted, currentBitrate, queue, queueIndex, shuffle, shuffleOrder, shufflePos, repeat, autoplayEnabled, smoothTransitions, activeEl])
+  }, [currentSong, isPlaying, volume, muted, currentBitrate, queue, queueIndex, shuffle, shuffleOrder, shufflePos, repeat, autoplayEnabled, smoothTransitions, activeEl, capturePlaybackTrace, observePlaybackStarted, reportPlaybackAnomaly])
 
   // Handle shortcuts
   useEffect(() => {
@@ -1341,9 +1458,21 @@ function AppContent() {
     if (!audible()) return
     const el = audible()
     let handled = false
-    const finishTrack = () => {
+    const finishTrack = (source = 'ended') => {
       if (handled || el !== audible()) return
       handled = true
+      const expectedNextIndex = repeat === 'one' || sleepTimerRef.current?.type === 'eot'
+        ? null
+        : getNextQueueIndex()
+      const endedAt = Date.now()
+      playbackEndRef.current = {
+        songId: currentSong?.id ? String(currentSong.id) : null,
+        queueIndex,
+        expectedNextIndex,
+        repeat,
+        at: endedAt
+      }
+      capturePlaybackTrace('track-ended', el, { source, expectedNextIndex, queueIndex })
       // Outgoing ended mid-fade — the crossfade owns the advance, but the
       // finished song still earns its play count first (threshold gate may
       // not have fired for short tails). A pending handshake resolves
@@ -1360,16 +1489,42 @@ function AppContent() {
       recordPlayStats(currentSong, el.duration || currentSong?.duration)
       countedPlayRef.current = null
       if (sleepTimerRef.current?.type === 'eot') {
+        playbackEndRef.current = null
+        capturePlaybackTrace('end-of-track-sleep-stop', el, { source })
         setSleepTimer(null)
         setIsPlaying(false)
         showToastMessage('Sleep timer — playback stopped', 'success')
         return
       }
       if (repeat === 'one' && currentSong) {
+        capturePlaybackTrace('repeat-one-replay', el, { source, queueIndex })
         el.currentTime = 0
         el.play().catch(e => console.error('Repeat play error:', e))
       } else {
-        handleNext()
+        capturePlaybackTrace('natural-next-request', el, {
+          source,
+          queueIndex,
+          expectedNextIndex
+        })
+        if (expectedNextIndex !== null) {
+          if (playbackEndWatchdogRef.current) clearTimeout(playbackEndWatchdogRef.current)
+          playbackEndWatchdogRef.current = setTimeout(() => {
+            if (playbackEndRef.current?.at !== endedAt) return
+            capturePlaybackTrace('next-track-start-timeout', audible(), {
+              source,
+              queueIndex,
+              expectedNextIndex,
+              waitedMs: 15000
+            })
+            reportPlaybackAnomaly('next-track-did-not-start', {
+              source,
+              queueIndex,
+              expectedNextIndex,
+              waitedMs: 15000
+            })
+          }, 15000)
+        }
+        handleNext('natural-end')
       }
     }
     const onPause = () => {
@@ -1377,7 +1532,7 @@ function AppContent() {
         el.currentTime >= el.duration - 0.25
       // Some streamed sources pause at EOF without dispatching `ended`.
       // Keep ordinary user pauses from advancing playback.
-      if (el.ended || nearEnd) finishTrack()
+      if (el.ended || nearEnd) finishTrack(el.ended ? 'pause-at-ended' : 'pause-near-eof')
     }
     el.addEventListener('ended', finishTrack)
     el.addEventListener('pause', onPause)
@@ -1385,7 +1540,7 @@ function AppContent() {
       el.removeEventListener('ended', finishTrack)
       el.removeEventListener('pause', onPause)
     }
-  }, [repeat, currentSong, queue, queueIndex, shuffle, shuffleOrder, shufflePos, autoplayEnabled, activeEl])
+  }, [repeat, currentSong, queue, queueIndex, shuffle, shuffleOrder, shufflePos, autoplayEnabled, activeEl, capturePlaybackTrace, reportPlaybackAnomaly])
 
   // Handle visibility change - resume playback when app returns from background (iOS/Android)
   useEffect(() => {
@@ -2174,8 +2329,14 @@ function AppContent() {
     }
   }
 
-  const handleNext = async () => {
+  const handleNext = async (source = 'manual') => {
     abortXfade()
+    capturePlaybackTrace('next-request', audible(), {
+      source,
+      queueIndex,
+      queueLength: queue.length,
+      expectedNextIndex: getNextQueueIndex()
+    })
     // Skip signal — advancing before the listen threshold (ended() arrives
     // at ~duration, so it never trips this). Skipped songs de-rank as seeds
     // for Daily/Weekly Mixes: a skip is a negative taste signal.
@@ -2279,6 +2440,10 @@ function AppContent() {
     autoplayAttemptedRef.current = false // re-arm before the guard — a track change resets the one-shot
     const song = list[index]
     if (!song) return
+    capturePlaybackTrace('queue-track-selected', audible(), {
+      selectedIndex: index,
+      queueLength: list.length
+    })
     if (audioGraphOn()) enableEq(audible())
     // Fade out the current track before swapping (smooth transitions)
     if (smoothTransitions && isPlaying && audible() && !audible().paused) {

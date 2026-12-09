@@ -149,6 +149,7 @@ function makeSqliteBackend() {
   const capErrorsStmt = db.prepare(`DELETE FROM client_errors WHERE signature NOT IN (
     SELECT signature FROM client_errors ORDER BY last_seen DESC LIMIT ?)`);
   const listErrStmt = db.prepare('SELECT * FROM client_errors ORDER BY count DESC, last_seen DESC LIMIT ?');
+  const listErrByVersionStmt = db.prepare('SELECT * FROM client_errors WHERE app_version = ? ORDER BY last_seen DESC LIMIT ?');
 
   const backend = {
     name: 'sqlite',
@@ -207,8 +208,10 @@ function makeSqliteBackend() {
         route: route || null, ua: userAgent || null, ver: appVersion || null, now: Date.now() });
       capErrorsStmt.run(ERROR_ROW_CAP);
     },
-    listClientErrors(limit = 50) {
-      return listErrStmt.all(limit);
+    listClientErrors(limit = 50, appVersion = null) {
+      return appVersion
+        ? listErrByVersionStmt.all(appVersion, limit)
+        : listErrStmt.all(limit);
     }
   };
 
@@ -551,9 +554,10 @@ function makePgBackend() {
       enqueue(() => sql`DELETE FROM client_errors WHERE signature NOT IN (
         SELECT signature FROM client_errors ORDER BY last_seen DESC LIMIT ${ERROR_ROW_CAP})`);
     },
-    listClientErrors(limit = 50) {
-      if (delegate) return delegate.listClientErrors(limit);
+    listClientErrors(limit = 50, appVersion = null) {
+      if (delegate) return delegate.listClientErrors(limit, appVersion);
       return [...errors.values()]
+        .filter(error => !appVersion || error.app_version === appVersion)
         .sort((a, b) => b.count - a.count || b.last_seen - a.last_seen)
         .slice(0, limit);
     },

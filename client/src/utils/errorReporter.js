@@ -25,6 +25,33 @@ export function reportClientError(error, context = {}) {
   } catch { /* reporting must never destabilize an already-broken path */ }
 }
 
+export function reportPlaybackTrace(trace) {
+  try {
+    const traceId = globalThis.crypto?.randomUUID?.() || `p${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const payload = {
+      schema: 1,
+      traceId,
+      capturedAt: Date.now(),
+      reason: String(trace?.reason || 'anomaly').slice(0, 80),
+      details: trace?.details || {},
+      events: Array.isArray(trace?.events) ? trace.events.slice(-8) : []
+    }
+    let stack = JSON.stringify(payload)
+    while (stack.length > 3500 && payload.events.length) {
+      payload.events.shift()
+      stack = JSON.stringify(payload)
+    }
+    if (stack.length > 3500) {
+      payload.details = { truncated: true }
+      stack = JSON.stringify(payload)
+    }
+    reportClientError({
+      message: `[playback-trace] ${payload.reason} ${traceId}`,
+      stack
+    }, { appVersion: 'playback-trace-v1', route: 'playback' })
+  } catch { /* diagnostics must never affect playback */ }
+}
+
 export function installGlobalErrorHandlers() {
   if (installed) return
   installed = true

@@ -3986,7 +3986,8 @@ app.get('/api/admin/errors', requireUser, (req, res) => {
   if (!ADMIN_USER_IDS.has(req.userId)) {
     return res.status(403).json({ success: false, error: 'Not an admin' });
   }
-  try { res.json({ success: true, data: store.listClientErrors(100) }) }
+  const appVersion = req.query.appVersion === 'playback-trace-v1' ? 'playback-trace-v1' : null;
+  try { res.json({ success: true, data: store.listClientErrors(100, appVersion) }) }
   catch { res.status(503).json({ success: false, error: 'storage unavailable' }) }
 });
 
