@@ -737,6 +737,8 @@ const streamHandler = async (req, res, bitrate = '320') => {
           'Content-Length': chunksize,
           'Content-Type': 'audio/mpeg',
           'Access-Control-Allow-Origin': '*', // WebAudio graph capture
+          // SW cache plugins can't read Content-Range without this (CORS filtering)
+          'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
         });
         
         file.pipe(res);
@@ -745,6 +747,7 @@ const streamHandler = async (req, res, bitrate = '320') => {
           'Content-Length': fileSize,
           'Content-Type': 'audio/mpeg',
           'Access-Control-Allow-Origin': '*',
+          'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
         });
         fs.createReadStream(filePath).pipe(res);
       }
@@ -853,6 +856,8 @@ const streamHandler = async (req, res, bitrate = '320') => {
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Headers', 'Range');
+      // SW cache plugins can't read Content-Range without this (CORS filtering)
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
       
       // Forward range response headers
       if (streamResponse.status === 206) {

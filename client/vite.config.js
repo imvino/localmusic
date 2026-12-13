@@ -77,9 +77,14 @@ export default defineConfig(({ mode }) => {
             {
               // Audio streams (any origin — dev same-origin, prod Render API).
               // The element always sends Range → server answers 206, which the
-              // Cache API CANNOT store. So on cache-miss we strip Range and fetch
-              // the full file (200, cacheable); rangeRequests then serves slices
-              // of the cached body for seeks. Cost: one full download per song.
+              // Cache API CANNOT store. Previously we stripped Range on cache
+              // miss so the network answered a cacheable 200 — but that 200 to
+              // a ranged request makes Chrome mark the stream NON-SEEKABLE
+              // (seekable = [0,0]), so every first-play seek snapped to 0:00
+              // until a later cache hit (the next/prev-track workaround).
+              // Now ranged requests pass through untouched (genuine 206 →
+              // seekable on first play); full-file responses are teed into the
+              // cache in the background instead, at zero extra bandwidth.
               // NOTE: Workbox RegExp routes must match cross-origin URLs from
               // href index 0 — an unanchored pattern never matches :3001.
               urlPattern: /^https?:\/\/[^/]+\/api\/stream\//,
@@ -89,16 +94,48 @@ export default defineConfig(({ mode }) => {
                 rangeRequests: true, // serve seeks from the cached full response
                 plugins: [
                   {
-                    requestWillFetch: async ({ request }) => {
-                      if (!request.headers.has('range')) return request
-                      const headers = new Headers(request.headers)
-                      headers.delete('range')
-                      return new Request(request.url, { headers, mode: 'cors' })
+                    fetchDidSucceed: async ({ request, response, event }) => {
+                      // Tee the progressive full-file stream into the cache:
+                      // the browser's initial `bytes=0-` fetch already pulls
+                      // the whole file as it plays — clone it, and once the
+                      // body completes store a reconstructed 200 so future
+                      // plays/seeks hit the cache. Aborted streams (track
+                      // skip) reject arrayBuffer() and cache nothing, so a
+                      // partial file is never stored.
+                      try {
+                        if (response.status === 206) {
+                          const cr = response.headers.get('content-range') || ''
+                          const m = cr.match(/^bytes 0-(\d+)\/(\d+)$/)
+                          if (m && +m[1] === +m[2] - 1) {
+                            const total = +m[2]
+                            const type = response.headers.get('content-type') || 'audio/mpeg'
+                            const clone = response.clone()
+                            const url = request.url
+                            const p = (async () => {
+                              try {
+                                const buf = await clone.arrayBuffer()
+                                if (buf.byteLength !== total) return
+                                const headers = new Headers()
+                                headers.set('content-type', type)
+                                headers.set('accept-ranges', 'bytes')
+                                const cache = await caches.open('audio-cache')
+                                await cache.put(new Request(url), new Response(buf, { status: 200, headers }))
+                              } catch (e) { /* aborted or quota — best-effort cache */ }
+                            })()
+                            event?.waitUntil?.(p)
+                          }
+                        }
+                      } catch (e) { /* caching is best-effort */ }
+                      return response
                     }
                   }
                 ],
                 cacheableResponse: {
-                  statuses: [0, 200] // 206 is uncacheable by design (Cache API)
+                  // 200 only — 206 is uncacheable by design (Cache API), and
+                  // opaque (status 0) responses can't be verified: a no-cors
+                  // range fetch looks identical to a full file, so caching it
+                  // could store a partial body and poison later seeks.
+                  statuses: [200]
                 },
                 expiration: {
                   maxEntries: 100,
